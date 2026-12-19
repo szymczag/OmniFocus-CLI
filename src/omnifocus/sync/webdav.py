@@ -19,7 +19,9 @@ from __future__ import annotations
 __author__ = "Maciej Szymczak <maciej@szymczak.at>"
 
 import asyncio
+import base64
 import logging
+from collections.abc import Generator
 from urllib.parse import urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 
@@ -38,6 +40,102 @@ _MAX_RETRIES = 3
 
 # Base delay in seconds between retries (doubles each attempt)
 _RETRY_BASE_DELAY = 0.5
+
+
+class _ChallengeAuth(httpx.Auth):
+    """HTTP auth that tries Basic first, then falls back to Digest.
+
+    Omni Sync Server advertises only ``WWW-Authenticate: Digest`` (no Basic),
+    so a plain Basic auth tuple always 401s against it. This class sends the
+    first request with Basic credentials and, on a 401 Digest challenge,
+    transparently replays the request using ``httpx.DigestAuth``. Servers that
+    accept Basic are unaffected (one preemptive Basic attempt, as before).
+    """
+
+    def __init__(self, username: str, password: str) -> None:
+        self._username = username
+        self._password = password
+        self._mode: str | None = None  # None = undecided, "basic", "digest"
+        # One DigestAuth for the client's lifetime: it keeps the server's last
+        # challenge, so later requests authenticate in one round trip instead
+        # of being sent twice (401 challenge, then the authenticated retry).
+        self._digest = httpx.DigestAuth(username, password)
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response]:
+        if self._mode == "digest":
+            yield from self._digest.auth_flow(request)
+            return
+
+        token = base64.b64encode(f"{self._username}:{self._password}".encode()).decode("ascii")
+        request.headers["Authorization"] = f"Basic {token}"
+        response = yield request
+
+        challenge = (response.headers.get("www-authenticate") or "").lower()
+        if response.status_code == 401 and "digest" in challenge:
+            self._mode = "digest"
+            request.headers.pop("Authorization", None)
+            yield from self._digest.auth_flow(request)
+            return
+
+        # Not a Digest challenge: the received response is final. httpx's auth
+        # protocol ends the flow here (no further yield) and returns the
+        # response that was just sent in.
+        self._mode = "basic"
+
+
+# Final URLs by configured URL, so a long-running process (the MCP server opens
+# a client per tool call) probes the redirect once instead of on every call.
+_RESOLVED_URLS: dict[str, str] = {}
+
+
+def resolve_redirect_url(base_url: str) -> str:
+    """Return the redirect-resolved *base_url*, probing the server once per process."""
+    if base_url not in _RESOLVED_URLS:
+        resolved = _probe_redirect_url(base_url)
+        if resolved == base_url:
+            # Nothing learned (no redirect, or the probe failed): probe again next time.
+            return resolved
+        _RESOLVED_URLS[base_url] = resolved
+    return _RESOLVED_URLS[base_url]
+
+
+def _probe_redirect_url(base_url: str) -> str:
+    """Resolve host-level HTTP redirects on the bundle URL.
+
+    Omni Sync Server redirects ``sync.omnigroup.com`` to a backend host such
+    as ``sync3.omnigroup.com``. httpx's DigestAuth does not interoperate with
+    redirects (the digest is computed against the pre-redirect host and the
+    backend rejects it), so the client pins the base URL to the final host
+    up front. Redirects that change the request path are not followed
+    (a login-wall redirect would otherwise poison the base URL).
+
+    Errors are swallowed: on any failure the original URL is used unchanged.
+    """
+    try:
+        probe = httpx.Client(follow_redirects=False, timeout=15.0)
+    except Exception:  # pragma: no cover - client construction is trivial
+        return base_url
+
+    try:
+        with probe:
+            original_path = httpx.URL(base_url).path
+            current = base_url
+            for _ in range(5):
+                response = probe.request("PROPFIND", current, headers={"Depth": "0"})
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    break
+                location = response.headers.get("location")
+                if not location:
+                    break
+                resolved = str(httpx.URL(current).join(location))
+                if httpx.URL(resolved).path != original_path:
+                    break
+                current = resolved
+            return current
+    except httpx.RequestError:
+        return base_url
+    except Exception:  # pragma: no cover - defensive
+        return base_url
 
 
 class WebDAVClient:
@@ -63,7 +161,7 @@ class WebDAVClient:
             base_url += "/"
         self._base_url = base_url
         self._client = httpx.AsyncClient(
-            auth=(username, password),
+            auth=_ChallengeAuth(username, password),
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
         )
@@ -88,7 +186,13 @@ class WebDAVClient:
 
     @classmethod
     def from_env(cls) -> WebDAVClient:
-        """Construct a client from environment variables.
+        """Construct a client from environment variables (see :meth:`env_config`)."""
+        base_url, username, password = cls.env_config()
+        return cls(base_url=resolve_redirect_url(base_url), username=username, password=password)
+
+    @staticmethod
+    def env_config() -> tuple[str, str, str]:
+        """Return ``(base_url, username, password)`` from environment variables.
 
         Credentials can be supplied in two ways (the second takes precedence):
 
@@ -134,7 +238,7 @@ class WebDAVClient:
         if missing:
             raise OFWebDAVError(f"Missing required environment variables: {', '.join(missing)}")
 
-        return cls(base_url=clean_url, username=username, password=password)
+        return clean_url, username, password
 
     # ------------------------------------------------------------------
     # Core operations

@@ -124,15 +124,20 @@ async def _service_text(coro: Awaitable[Any]) -> list[TextContent]:
         return _text({"error": str(exc)})
 
 
+def _store() -> OFocusStore:
+    """Return a store over the process-wide WebDAV client (see ``OFocusStore.from_env``)."""
+    return OFocusStore.from_env(shared_client=True)
+
+
 async def _load_model(force: bool = False) -> OFModel:
     """Load the current OFModel via the store."""
-    async with OFocusStore.from_env() as store:
+    async with _store() as store:
         return await store.load(force_refresh=force)
 
 
 def _service() -> StoreBackedApiService:
     """Return a store-backed service using MCP-local loader/store hooks."""
-    return StoreBackedApiService(load_model=_load_model, store_factory=OFocusStore.from_env)
+    return StoreBackedApiService(load_model=_load_model, store_factory=_store)
 
 
 # ---------------------------------------------------------------------------
@@ -686,7 +691,7 @@ async def _handle_complete_task(args: dict[str, Any]) -> list[TextContent]:
         return _text({"error": f"No active task matching {query!r}"})
     task = results[0].task
 
-    async with OFocusStore.from_env() as store:
+    async with _store() as store:
         result = await store.complete_task(task)
 
     return _text(result)
