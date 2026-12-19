@@ -11,7 +11,7 @@ import pytest
 import respx
 
 from omnifocus.errors import OFWebDAVError
-from omnifocus.sync.webdav import WebDAVClient, _ChallengeAuth, _resolve_redirect_url
+from omnifocus.sync.webdav import WebDAVClient, _ChallengeAuth, _probe_redirect_url
 
 BASE_URL = "https://dav.example.com/omnifocus/OmniFocus.ofocus/"
 
@@ -507,7 +507,7 @@ class TestChallengeAuth:
 
 
 # ---------------------------------------------------------------------------
-# _resolve_redirect_url
+# _probe_redirect_url
 # ---------------------------------------------------------------------------
 
 
@@ -515,7 +515,7 @@ class TestResolveRedirectUrl:
     def test_no_redirect_returns_original(self) -> None:
         with respx.mock:
             respx.route(method="PROPFIND", url=BASE_URL).mock(return_value=httpx.Response(401))
-            assert _resolve_redirect_url(BASE_URL) == BASE_URL
+            assert _probe_redirect_url(BASE_URL) == BASE_URL
 
     def test_follows_host_redirect_preserving_path(self) -> None:
         backend = "https://backend.example.com/omnifocus/OmniFocus.ofocus/"
@@ -524,7 +524,7 @@ class TestResolveRedirectUrl:
                 return_value=httpx.Response(302, headers={"location": backend})
             )
             respx.route(method="PROPFIND", url=backend).mock(return_value=httpx.Response(401))
-            assert _resolve_redirect_url(BASE_URL) == backend
+            assert _probe_redirect_url(BASE_URL) == backend
 
     def test_does_not_follow_path_changing_redirect(self) -> None:
         with respx.mock:
@@ -533,12 +533,12 @@ class TestResolveRedirectUrl:
                     302, headers={"location": "https://dav.example.com/login"}
                 )
             )
-            assert _resolve_redirect_url(BASE_URL) == BASE_URL
+            assert _probe_redirect_url(BASE_URL) == BASE_URL
 
     def test_stops_when_location_missing(self) -> None:
         with respx.mock:
             respx.route(method="PROPFIND", url=BASE_URL).mock(return_value=httpx.Response(302))
-            assert _resolve_redirect_url(BASE_URL) == BASE_URL
+            assert _probe_redirect_url(BASE_URL) == BASE_URL
 
     def test_follows_multiple_hops(self) -> None:
         hop1 = "https://h1.example.com/omnifocus/OmniFocus.ofocus/"
@@ -551,7 +551,7 @@ class TestResolveRedirectUrl:
                 return_value=httpx.Response(302, headers={"location": hop2})
             )
             respx.route(method="PROPFIND", url=hop2).mock(return_value=httpx.Response(401))
-            assert _resolve_redirect_url(BASE_URL) == hop2
+            assert _probe_redirect_url(BASE_URL) == hop2
 
     def test_redirect_loop_capped_at_five_hops(self) -> None:
         targets = [f"https://h{i}.example.com/omnifocus/OmniFocus.ofocus/" for i in range(1, 8)]
@@ -561,11 +561,11 @@ class TestResolveRedirectUrl:
                 respx.route(method="PROPFIND", url=urls[i]).mock(
                     return_value=httpx.Response(302, headers={"location": urls[i + 1]})
                 )
-            assert _resolve_redirect_url(BASE_URL) == targets[4]
+            assert _probe_redirect_url(BASE_URL) == targets[4]
 
     def test_request_error_returns_original(self) -> None:
         with respx.mock:
             respx.route(method="PROPFIND", url=BASE_URL).mock(
                 side_effect=[httpx.ConnectError("boom")]
             )
-            assert _resolve_redirect_url(BASE_URL) == BASE_URL
+            assert _probe_redirect_url(BASE_URL) == BASE_URL

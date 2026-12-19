@@ -56,10 +56,14 @@ class _ChallengeAuth(httpx.Auth):
         self._username = username
         self._password = password
         self._mode: str | None = None  # None = undecided, "basic", "digest"
+        # One DigestAuth for the client's lifetime: it keeps the server's last
+        # challenge, so later requests authenticate in one round trip instead
+        # of being sent twice (401 challenge, then the authenticated retry).
+        self._digest = httpx.DigestAuth(username, password)
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response]:
         if self._mode == "digest":
-            yield from httpx.DigestAuth(self._username, self._password).auth_flow(request)
+            yield from self._digest.auth_flow(request)
             return
 
         token = base64.b64encode(f"{self._username}:{self._password}".encode()).decode("ascii")
@@ -70,7 +74,7 @@ class _ChallengeAuth(httpx.Auth):
         if response.status_code == 401 and "digest" in challenge:
             self._mode = "digest"
             request.headers.pop("Authorization", None)
-            yield from httpx.DigestAuth(self._username, self._password).auth_flow(request)
+            yield from self._digest.auth_flow(request)
             return
 
         # Not a Digest challenge: the received response is final. httpx's auth
@@ -79,7 +83,23 @@ class _ChallengeAuth(httpx.Auth):
         self._mode = "basic"
 
 
-def _resolve_redirect_url(base_url: str) -> str:
+# Final URLs by configured URL, so a long-running process (the MCP server opens
+# a client per tool call) probes the redirect once instead of on every call.
+_RESOLVED_URLS: dict[str, str] = {}
+
+
+def resolve_redirect_url(base_url: str) -> str:
+    """Return the redirect-resolved *base_url*, probing the server once per process."""
+    if base_url not in _RESOLVED_URLS:
+        resolved = _probe_redirect_url(base_url)
+        if resolved == base_url:
+            # Nothing learned (no redirect, or the probe failed): probe again next time.
+            return resolved
+        _RESOLVED_URLS[base_url] = resolved
+    return _RESOLVED_URLS[base_url]
+
+
+def _probe_redirect_url(base_url: str) -> str:
     """Resolve host-level HTTP redirects on the bundle URL.
 
     Omni Sync Server redirects ``sync.omnigroup.com`` to a backend host such
@@ -166,7 +186,13 @@ class WebDAVClient:
 
     @classmethod
     def from_env(cls) -> WebDAVClient:
-        """Construct a client from environment variables.
+        """Construct a client from environment variables (see :meth:`env_config`)."""
+        base_url, username, password = cls.env_config()
+        return cls(base_url=resolve_redirect_url(base_url), username=username, password=password)
+
+    @staticmethod
+    def env_config() -> tuple[str, str, str]:
+        """Return ``(base_url, username, password)`` from environment variables.
 
         Credentials can be supplied in two ways (the second takes precedence):
 
@@ -212,7 +238,7 @@ class WebDAVClient:
         if missing:
             raise OFWebDAVError(f"Missing required environment variables: {', '.join(missing)}")
 
-        return cls(base_url=_resolve_redirect_url(clean_url), username=username, password=password)
+        return clean_url, username, password
 
     # ------------------------------------------------------------------
     # Core operations

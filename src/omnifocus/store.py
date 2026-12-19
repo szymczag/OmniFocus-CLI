@@ -89,7 +89,7 @@ from omnifocus.sync.protocol import (
     ClientStateRef,
     build_bundle_state,
 )
-from omnifocus.sync.webdav import WebDAVClient
+from omnifocus.sync.webdav import WebDAVClient, resolve_redirect_url
 from omnifocus.writer import (
     AddTaskPlan,
     TaskWriter,
@@ -108,6 +108,13 @@ _WRITER_IDENTITY_FILENAME = "writer_identity.json"
 # rewrites it (a sync race). Retry a few times, then skip the superseded peer state.
 _CLIENT_FETCH_ATTEMPTS = 3
 _CLIENT_FETCH_RETRY_DELAY = 0.3
+# Bundle ZIPs (the baseline and transactions) never change once written: a new
+# transaction or a compacted baseline gets a new filename. They are kept under
+# this cache subdirectory so a rebuild downloads only files it has not seen.
+_BUNDLE_FILES_DIRNAME = "bundle-files"
+# Downloads in flight at once. Omni Sync Server answers each GET in roughly
+# one round trip, so a rebuild of ~60 files is latency-bound when sequential.
+_DOWNLOAD_CONCURRENCY = 8
 BundleFingerprint = tuple[str, tuple[str, ...], tuple[str, ...]]
 DocumentKeys = dict[int, tuple[bytes, bytes]]
 WriteStrategy = str
@@ -179,8 +186,11 @@ class OFocusStore:
         client: WebDAVClient,
         passphrase: str | None = None,
         cache_dir: Path | None = None,
+        *,
+        owns_client: bool = True,
     ) -> None:
         self._client = client
+        self._owns_client = owns_client
         self._passphrase = passphrase
         self._cache_dir = cache_dir or _default_cache_dir()
         self._cache_path = self._cache_dir / _CACHE_FILENAME
@@ -195,14 +205,15 @@ class OFocusStore:
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        await self._client.aclose()
+        if self._owns_client:
+            await self._client.aclose()
 
     # ------------------------------------------------------------------
     # Factory
     # ------------------------------------------------------------------
 
     @classmethod
-    def from_env(cls) -> OFocusStore:
+    def from_env(cls, *, shared_client: bool = False) -> OFocusStore:
         """Construct a store from environment variables.
 
         Required:
@@ -214,15 +225,20 @@ class OFocusStore:
             "linked password" mode uses the same credential for both).
             ``OF_CACHE_DIR`` — cache directory (default repo-local ``.of-cache``).
 
+        Args:
+            shared_client: Use one WebDAV client per event loop and configuration,
+                left open when the store exits, so a long-running process such as
+                the MCP server keeps its connections and Digest state across calls.
+
         Raises:
             OFWebDAVError: If required WebDAV env vars are missing.
         """
-        client = WebDAVClient.from_env()
+        client = _shared_webdav_client() if shared_client else WebDAVClient.from_env()
         passphrase = (
             read_env_or_file("OF_ENCRYPTION_PASSPHRASE", error_type=OFWebDAVError)
             or _webdav_password_from_env()
         )
-        return cls(client=client, passphrase=passphrase or None)
+        return cls(client=client, passphrase=passphrase or None, owns_client=not shared_client)
 
     # ------------------------------------------------------------------
     # Public API
@@ -746,8 +762,10 @@ class OFocusStore:
         """Download the bundle, decrypt if needed, parse, cache, and return."""
         log.debug("Bundle: baseline=%s  transactions=%d", baseline_name, len(tx_names))
 
-        log.debug("Downloading baseline %s", baseline_name)
-        baseline_raw = await self._client.get_file(baseline_name)
+        log.debug("Fetching baseline %s and %d transaction(s)", baseline_name, len(tx_names))
+        raw_files = await self._fetch_bundle_files([baseline_name, *tx_names])
+        self._prune_bundle_files({baseline_name, *tx_names})
+        baseline_raw = raw_files[0]
         log.debug(
             "Baseline header (hex): %s  ascii: %r",
             baseline_raw[:32].hex(),
@@ -762,11 +780,7 @@ class OFocusStore:
 
         baseline_bytes = self._maybe_decrypt(baseline_raw, doc_keys)
 
-        tx_bytes_list: list[bytes] = []
-        for name in tx_names:
-            log.debug("Downloading transaction %s", name)
-            raw = await self._client.get_file(name)
-            tx_bytes_list.append(self._maybe_decrypt(raw, doc_keys))
+        tx_bytes_list = [self._maybe_decrypt(raw, doc_keys) for raw in raw_files[1:]]
 
         log.debug("Parsing model from %d file(s)…", 1 + len(tx_bytes_list))
         model = build_model(baseline_bytes, tx_bytes_list)
@@ -789,7 +803,7 @@ class OFocusStore:
         encrypted_plist: bytes | None = None
         key_slot: tuple[int, bytes, bytes] | None = None
 
-        baseline_raw = await self._client.get_file(bundle_state.baseline.filename)
+        baseline_raw = (await self._fetch_bundle_files([bundle_state.baseline.filename]))[0]
         encrypted = is_encrypted(baseline_raw)
 
         state = self._load_writer_state()
@@ -928,13 +942,80 @@ class OFocusStore:
         be unreadable while another device rewrites it. Each fetch is retried, then the superseded
         peer state is skipped rather than failing the whole operation.
         """
+        semaphore = asyncio.Semaphore(_DOWNLOAD_CONCURRENCY)
+
+        async def fetch(filename: str) -> bytes | None:
+            async with semaphore:
+                return await self._fetch_client_file(filename)
+
+        refs = list(state.clients)
+        payloads = await asyncio.gather(*(fetch(ref.filename) for ref in refs))
         documents: dict[str, ClientStateDocument] = {}
-        for ref in state.clients:
-            data = await self._fetch_client_file(ref.filename)
+        for ref, data in zip(refs, payloads, strict=True):
             if data is None:
                 continue
             documents[ref.client_id] = parse_client_state_plist(data)
         return documents
+
+    async def _fetch_bundle_files(self, names: list[str]) -> list[bytes]:
+        """Return bundle ZIPs in *names* order, from the file cache or downloaded in parallel.
+
+        Bundle ZIPs are immutable under their filename, so a cached copy is always current.
+        Downloaded files are stored (still encrypted, as on the server) for the next rebuild.
+        """
+        results: dict[str, bytes] = {}
+        missing: list[str] = []
+        for name in dict.fromkeys(names):
+            path = self._bundle_file_path(name)
+            try:
+                if path is None:
+                    raise FileNotFoundError(name)
+                results[name] = path.read_bytes()
+            except OSError:
+                missing.append(name)
+        if missing:
+            log.debug(
+                "Downloading %d of %d bundle file(s)", len(missing), len(results) + len(missing)
+            )
+            semaphore = asyncio.Semaphore(_DOWNLOAD_CONCURRENCY)
+
+            async def fetch(name: str) -> None:
+                async with semaphore:
+                    data = await self._client.get_file(name)
+                results[name] = data
+                self._store_bundle_file(name, data)
+
+            await asyncio.gather(*(fetch(name) for name in missing))
+        return [results[name] for name in names]
+
+    def _bundle_file_path(self, name: str) -> Path | None:
+        """Return the cache path for a bundle ZIP, or ``None`` for a name that is not cacheable."""
+        if not name.endswith(".zip") or "/" in name or "\\" in name or name.startswith("."):
+            return None
+        return self._cache_dir / _BUNDLE_FILES_DIRNAME / name
+
+    def _store_bundle_file(self, name: str, data: bytes) -> None:
+        """Write a downloaded bundle ZIP to the file cache; failures only cost a re-download."""
+        path = self._bundle_file_path(name)
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        except OSError as exc:
+            log.debug("Could not cache bundle file %s: %s", name, exc)
+
+    def _prune_bundle_files(self, keep: set[str]) -> None:
+        """Delete cached bundle ZIPs that are no longer part of the bundle."""
+        directory = self._cache_dir / _BUNDLE_FILES_DIRNAME
+        try:
+            stale = [path for path in directory.iterdir() if path.name not in keep]
+        except OSError:
+            return
+        for path in stale:
+            path.unlink(missing_ok=True)
 
     async def _fetch_client_file(self, filename: str) -> bytes | None:
         """Fetch a ``.client`` file, retrying transient 404s and skipping if it stays missing."""
@@ -1374,6 +1455,23 @@ class OFocusStore:
 # ---------------------------------------------------------------------------
 # Module-level helpers
 # ---------------------------------------------------------------------------
+
+
+_shared_client: tuple[asyncio.AbstractEventLoop, tuple[str, str, str], WebDAVClient] | None = None
+
+
+def _shared_webdav_client() -> WebDAVClient:
+    """Return the WebDAV client shared on the running event loop for the current configuration."""
+    global _shared_client
+    loop = asyncio.get_running_loop()
+    config = WebDAVClient.env_config()
+    if _shared_client is None or _shared_client[0] is not loop or _shared_client[1] != config:
+        base_url, username, password = config
+        client = WebDAVClient(
+            base_url=resolve_redirect_url(base_url), username=username, password=password
+        )
+        _shared_client = (loop, config, client)
+    return _shared_client[2]
 
 
 def _webdav_password_from_env() -> str:
