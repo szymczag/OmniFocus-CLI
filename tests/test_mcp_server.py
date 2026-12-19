@@ -298,8 +298,10 @@ class TestCallToolDispatch:
     @pytest.mark.asyncio
     async def test_unknown_tool_returns_error(self) -> None:
         result = await call_tool("nonexistent_tool", {})
-        data = _parse_response(result)
+        data = _parse_response(result.content)
         assert "error" in data
+        assert result.isError is True
+        assert result.structuredContent is None
 
     @pytest.mark.asyncio
     async def test_of_error_returned_as_error_dict(self) -> None:
@@ -310,8 +312,9 @@ class TestCallToolDispatch:
             AsyncMock(side_effect=OFWebDAVError("timeout")),
         ):
             result = await call_tool("list_tasks", {})
-        data = _parse_response(result)
+        data = _parse_response(result.content)
         assert "error" in data
+        assert result.isError is True
 
 
 # ---------------------------------------------------------------------------
@@ -1621,7 +1624,104 @@ class TestCallToolErrors:
         with patch("omnifocus.mcp_server._handle_list_tasks", _boom):
             result = await call_tool("list_tasks", {})
 
-        assert _parse_response(result)["error"] == "boom"
+        assert _parse_response(result.content)["error"] == "boom"
+        assert result.isError is True
+
+
+# ---------------------------------------------------------------------------
+# outputSchema / structuredContent
+# ---------------------------------------------------------------------------
+
+_SCHEMA_CASES: list[tuple[str, dict[str, Any]]] = [
+    ("list_tasks", {}),
+    ("search_tasks", {"query": "tests"}),
+    ("get_task", {"task_id": "t1"}),
+    ("add_task", {"name": "New task"}),
+    ("complete_task", {"query": "t1"}),
+    ("update_task", {"task_id": "t1", "flagged": False}),
+    ("update_task", {"task_id": "t1", "dropped": True}),
+    ("get_project", {"project_id": "p1"}),
+    ("add_project", {"name": "New project"}),
+    ("update_project", {"project_id": "p1", "name": "Renamed"}),
+    ("update_project", {"project_id": "p1", "status": "done"}),
+    ("update_project", {"project_id": "p1", "status": "dropped"}),
+    ("complete_project", {"query": "p1"}),
+    ("list_projects", {"status": "all"}),
+    ("list_projects_for_review", {"due_only": False}),
+    ("mark_project_reviewed", {"project_id": "p1"}),
+    ("list_folders", {}),
+    ("get_folder", {"folder_id": "f1"}),
+    ("get_folder_tree", {}),
+    ("add_folder", {"name": "Folder"}),
+    ("update_folder", {"folder_id": "f1", "name": "Work"}),
+    ("drop_folder", {"folder_id": "f1"}),
+    ("list_tags", {"all": True}),
+    ("get_tag", {"tag_id": "tag1"}),
+    ("add_tag", {"name": "@new"}),
+    ("update_tag", {"tag_id": "tag1", "name": "@home"}),
+    ("drop_tag", {"tag_id": "tag1"}),
+    ("sync_now", {}),
+]
+
+
+def _tree_model() -> OFModel:
+    """Fixture model extended with nested folders and unfiled/dangling projects."""
+    model = _make_model()
+    model.folders["f2"] = dataclasses.replace(
+        model.folders["f1"], id="f2", name="Child", parent_folder_id="f1"
+    )
+    model.projects["p4"] = dataclasses.replace(model.projects["p2"], id="p4", folder_id=None)
+    model.projects["p5"] = dataclasses.replace(model.projects["p2"], id="p5", folder_id="gone")
+    model.tags["tag3"] = Tag(
+        id="tag3", name="@child", parent_tag_id="tag1", rank=1, added=NOW, hidden=NOW
+    )
+    return model
+
+
+class TestOutputSchemas:
+    @pytest.mark.asyncio
+    async def test_every_tool_declares_object_output_schema(self) -> None:
+        from jsonschema import Draft202012Validator
+
+        tools = await list_tools()
+        for tool in tools:
+            assert tool.outputSchema is not None, tool.name
+            assert tool.outputSchema["type"] == "object", tool.name
+            Draft202012Validator.check_schema(tool.outputSchema)
+
+    def test_cases_cover_every_tool(self) -> None:
+        tools = asyncio.run(list_tools())
+        assert {name for name, _ in _SCHEMA_CASES} == {tool.name for tool in tools}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("name", "args"), _SCHEMA_CASES)
+    async def test_structured_content_matches_schema(self, name: str, args: dict[str, Any]) -> None:
+        import jsonschema
+
+        schemas = {tool.name: tool.outputSchema for tool in await list_tools()}
+        model = _tree_model()
+        mock = _mock_store(model)
+        with patch("omnifocus.mcp_server._load_model", AsyncMock(return_value=model)):
+            with patch("omnifocus.mcp_server.OFocusStore.from_env", return_value=mock):
+                result = await call_tool(name, args)
+
+        assert not result.isError, result.content
+        assert result.structuredContent is not None
+        jsonschema.validate(result.structuredContent, schemas[name])
+        text = _parse_response(result.content)
+        if isinstance(text, list):
+            # Backward compatible: text stays a bare array; structured wraps it.
+            assert list(result.structuredContent.values()) == [text]
+            assert text, name
+        else:
+            assert result.structuredContent == text
+
+    @pytest.mark.asyncio
+    async def test_mutation_schema_exposes_entity_specific_id(self) -> None:
+        schemas = {tool.name: tool.outputSchema for tool in await list_tools()}
+        assert "tag_id" in schemas["add_tag"]["required"]
+        assert "task_id" in schemas["add_task"]["required"]
+        assert "id" in schemas["list_tasks"]["properties"]["tasks"]["items"]["required"]
 
 
 class TestMain:
