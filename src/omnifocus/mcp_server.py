@@ -84,6 +84,7 @@ from omnifocus.api_common import (
     validate_tag_parent_change,
 )
 from omnifocus.api_service import StoreBackedApiService
+from omnifocus.dateparse import local_timezone
 from omnifocus.errors import OFError
 from omnifocus.fuzzy import find_tasks
 from omnifocus.mcp_schemas import LIST_RESULT_KEYS, OUTPUT_SCHEMAS
@@ -131,13 +132,21 @@ _LOCAL_DATE_INPUT = (
     "{what} as local wall-clock time without offset, YYYY-MM-DDTHH:MM:SS: stored as "
     "written, the way times show in the OmniFocus app. An offset or Z is dropped, "
     "not converted, so send the user's local time, not UTC. Also accepted: "
-    "YYYY-MM-DD (19:00), today, tomorrow, mon-sun (days counted in the server's "
-    "time zone){clear}"
+    "YYYY-MM-DD (19:00), and today, tomorrow, mon-sun (19:00), counted in `timezone` "
+    "if given, else the server's time zone (UTC){clear}"
 )
 _DUE_INPUT = _LOCAL_DATE_INPUT.format(what="Due date", clear=".")
 _DEFER_INPUT = _LOCAL_DATE_INPUT.format(what="Defer date", clear=".")
 _DUE_UPDATE = _LOCAL_DATE_INPUT.format(what="Due date", clear="; empty string clears it.")
 _DEFER_UPDATE = _LOCAL_DATE_INPUT.format(what="Defer date", clear="; empty string clears it.")
+_TIMEZONE_INPUT = {
+    "type": "string",
+    "description": (
+        "The user's current IANA time zone, e.g. Europe/Belgrade, for today, tomorrow "
+        "and mon-sun in due/defer. Pass it whenever you use those words; the user "
+        "travels, so take it from their current context, not from earlier calls."
+    ),
+}
 
 
 async def _load_model(force: bool = False) -> OFModel:
@@ -244,6 +253,7 @@ def _tool_definitions() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "timezone": _TIMEZONE_INPUT,
                     "name": {"type": "string", "description": "Task name"},
                     "project": {"type": "string", "description": "Project name (substring)"},
                     "parent_task_id": {
@@ -300,6 +310,7 @@ def _tool_definitions() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "timezone": _TIMEZONE_INPUT,
                     "task_id": {"type": "string", "description": _TASK_ID},
                     "name": {"type": "string"},
                     "project_id": {
@@ -372,6 +383,7 @@ def _tool_definitions() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "timezone": _TIMEZONE_INPUT,
                     "name": {"type": "string"},
                     "folder": {"type": "string", "description": "Folder name substring"},
                     "due": {"type": "string", "description": _DUE_INPUT},
@@ -389,6 +401,7 @@ def _tool_definitions() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "timezone": _TIMEZONE_INPUT,
                     "project_id": {"type": "string", "description": _PROJECT_ID},
                     "name": {"type": "string"},
                     "folder_id": {
@@ -661,7 +674,8 @@ async def _dispatch(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         return _text({"error": f"Unknown tool: {name}"})
     try:
         typed_handler = cast(Callable[[dict[str, Any]], Awaitable[list[TextContent]]], handler)
-        return await typed_handler(arguments)
+        with local_timezone(arguments.get("timezone")):
+            return await typed_handler(arguments)
     except OFError as exc:
         return _text({"error": str(exc)})
 
