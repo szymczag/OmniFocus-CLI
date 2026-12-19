@@ -7,6 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Every MCP tool now declares an `outputSchema` and returns `structuredContent`, so clients
+  and code-generating agents know result field names (for example `add_tag` returns `tag_id`,
+  list tools return objects with `id`). List tools wrap their array under a key in
+  `structuredContent` (`tasks`, `projects`, `folders`, `tags`); the JSON text content is
+  unchanged. Error results are now flagged with `isError`.
+- MCP input descriptions state which result field each ID argument comes from.
+
 ## [1.4.1] - 2026-07-18
 
 ### Fixed

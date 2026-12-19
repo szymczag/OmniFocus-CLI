@@ -69,7 +69,7 @@ from typing import Any, cast
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, TextContent, Tool
 
 from omnifocus.api_common import (
     folder_summary,
@@ -84,8 +84,10 @@ from omnifocus.api_common import (
     validate_tag_parent_change,
 )
 from omnifocus.api_service import StoreBackedApiService
+from omnifocus.dateparse import local_timezone
 from omnifocus.errors import OFError
 from omnifocus.fuzzy import find_tasks
+from omnifocus.mcp_schemas import LIST_RESULT_KEYS, OUTPUT_SCHEMAS
 from omnifocus.models import OFModel
 from omnifocus.store import OFocusStore
 
@@ -124,6 +126,29 @@ async def _service_text(coro: Awaitable[Any]) -> list[TextContent]:
         return _text({"error": str(exc)})
 
 
+# Due and defer dates are floating local times in OmniFocus: the stored digits
+# are shown as they are on every device, with no time zone.
+_LOCAL_DATE_INPUT = (
+    "{what} as local wall-clock time without offset, YYYY-MM-DDTHH:MM:SS: stored as "
+    "written, the way times show in the OmniFocus app. An offset or Z is dropped, "
+    "not converted, so send the user's local time, not UTC. Also accepted: "
+    "YYYY-MM-DD (19:00), and today, tomorrow, mon-sun (19:00), counted in `timezone` "
+    "if given, else the server's time zone (UTC){clear}"
+)
+_DUE_INPUT = _LOCAL_DATE_INPUT.format(what="Due date", clear=".")
+_DEFER_INPUT = _LOCAL_DATE_INPUT.format(what="Defer date", clear=".")
+_DUE_UPDATE = _LOCAL_DATE_INPUT.format(what="Due date", clear="; empty string clears it.")
+_DEFER_UPDATE = _LOCAL_DATE_INPUT.format(what="Defer date", clear="; empty string clears it.")
+_TIMEZONE_INPUT = {
+    "type": "string",
+    "description": (
+        "The user's current IANA time zone, e.g. Europe/Belgrade, for today, tomorrow "
+        "and mon-sun in due/defer. Pass it whenever you use those words; the user "
+        "travels, so take it from their current context, not from earlier calls."
+    ),
+}
+
+
 async def _load_model(force: bool = False) -> OFModel:
     """Load the current OFModel via the store."""
     async with OFocusStore.from_env() as store:
@@ -142,7 +167,22 @@ def _service() -> StoreBackedApiService:
 
 @server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
 async def list_tools() -> list[Tool]:
-    """Return the list of all MCP tools provided by this server."""
+    """Return the list of all MCP tools provided by this server, with output schemas."""
+    return [
+        tool.model_copy(update={"outputSchema": OUTPUT_SCHEMAS[tool.name]})
+        for tool in _tool_definitions()
+    ]
+
+
+_TASK_ID = "Task ID: the `id` field of list_tasks/search_tasks/get_task, or `task_id` from add_task"
+_PROJECT_ID = (
+    "Project ID: the `id` field of list_projects/get_project, or `project_id` from add_project"
+)
+_FOLDER_ID = "Folder ID: the `id` field of list_folders/get_folder, or `folder_id` from add_folder"
+_TAG_ID = "Tag ID: the `id` field of list_tags/get_tag, or `tag_id` from add_tag"
+
+
+def _tool_definitions() -> list[Tool]:
     return [
         Tool(
             name="list_tasks",
@@ -179,7 +219,7 @@ async def list_tools() -> list[Tool]:
                         ),
                     },
                     "tag": {"type": "string", "description": "Tag name substring"},
-                    "tag_id": {"type": "string", "description": "Exact tag ID"},
+                    "tag_id": {"type": "string", "description": "Exact " + _TAG_ID},
                     "limit": {"type": "integer", "description": "Max tasks to return (default 50)"},
                 },
             },
@@ -202,7 +242,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "task_id": {"type": "string", "description": "Task ID"},
+                    "task_id": {"type": "string", "description": _TASK_ID},
                 },
                 "required": ["task_id"],
             },
@@ -213,20 +253,18 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "timezone": _TIMEZONE_INPUT,
                     "name": {"type": "string", "description": "Task name"},
                     "project": {"type": "string", "description": "Project name (substring)"},
                     "parent_task_id": {
                         "type": "string",
-                        "description": "Nest under this task/project ID (excludes project)",
+                        "description": (
+                            "Nest under this task or project ID (task `id` / project `id`); "
+                            "cannot be combined with project"
+                        ),
                     },
-                    "due": {
-                        "type": "string",
-                        "description": "Due date ISO 8601 or natural (today/tomorrow/mon-sun)",
-                    },
-                    "defer": {
-                        "type": "string",
-                        "description": "Defer date ISO 8601 or natural (today/tomorrow/mon-sun)",
-                    },
+                    "due": {"type": "string", "description": _DUE_INPUT},
+                    "defer": {"type": "string", "description": _DEFER_INPUT},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "repeat_every": {
@@ -272,9 +310,13 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "task_id": {"type": "string"},
+                    "timezone": _TIMEZONE_INPUT,
+                    "task_id": {"type": "string", "description": _TASK_ID},
                     "name": {"type": "string"},
-                    "project_id": {"type": "string", "description": "Move task into this project"},
+                    "project_id": {
+                        "type": "string",
+                        "description": "Move task into this project. " + _PROJECT_ID,
+                    },
                     "clear_project": {
                         "type": "boolean",
                         "description": "Remove project assignment and move task to inbox",
@@ -283,11 +325,8 @@ async def list_tools() -> list[Tool]:
                         "type": "boolean",
                         "description": "When true, move task to inbox",
                     },
-                    "due": {"type": "string", "description": "ISO 8601 datetime or empty to clear"},
-                    "defer": {
-                        "type": "string",
-                        "description": "ISO 8601 datetime or empty to clear",
-                    },
+                    "due": {"type": "string", "description": _DUE_UPDATE},
+                    "defer": {"type": "string", "description": _DEFER_UPDATE},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "estimate": {
@@ -297,7 +336,7 @@ async def list_tools() -> list[Tool]:
                     "tag_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Replace tag IDs on the task",
+                        "description": "Replace tag IDs on the task (tag `id` values, not names)",
                     },
                     "clear_tags": {"type": "boolean"},
                     "dropped": {"type": "boolean"},
@@ -333,7 +372,7 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "project_id": {"type": "string", "description": "Project ID"},
+                    "project_id": {"type": "string", "description": _PROJECT_ID},
                 },
                 "required": ["project_id"],
             },
@@ -344,10 +383,11 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "timezone": _TIMEZONE_INPUT,
                     "name": {"type": "string"},
                     "folder": {"type": "string", "description": "Folder name substring"},
-                    "due": {"type": "string", "description": "Due date ISO 8601 or natural"},
-                    "defer": {"type": "string", "description": "Defer date ISO 8601 or natural"},
+                    "due": {"type": "string", "description": _DUE_INPUT},
+                    "defer": {"type": "string", "description": _DEFER_INPUT},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "status": {"type": "string", "enum": ["active", "inactive"]},
@@ -361,25 +401,26 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "project_id": {"type": "string"},
+                    "timezone": _TIMEZONE_INPUT,
+                    "project_id": {"type": "string", "description": _PROJECT_ID},
                     "name": {"type": "string"},
-                    "folder_id": {"type": "string", "description": "Move project into this folder"},
+                    "folder_id": {
+                        "type": "string",
+                        "description": "Move project into this folder. " + _FOLDER_ID,
+                    },
                     "clear_folder": {
                         "type": "boolean",
                         "description": "Remove folder assignment from the project",
                     },
-                    "due": {"type": "string", "description": "ISO 8601 datetime or empty to clear"},
-                    "defer": {
-                        "type": "string",
-                        "description": "ISO 8601 datetime or empty to clear",
-                    },
+                    "due": {"type": "string", "description": _DUE_UPDATE},
+                    "defer": {"type": "string", "description": _DEFER_UPDATE},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "status": {"type": "string", "enum": ["active", "inactive", "done", "dropped"]},
                     "tag_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Replace tag IDs on the project",
+                        "description": "Replace tag IDs on the project (tag `id` values)",
                     },
                     "clear_tags": {"type": "boolean"},
                 },
@@ -409,7 +450,7 @@ async def list_tools() -> list[Tool]:
                         "description": "Filter by status (default: active)",
                     },
                     "tag": {"type": "string", "description": "Tag name substring"},
-                    "tag_id": {"type": "string", "description": "Exact tag ID"},
+                    "tag_id": {"type": "string", "description": "Exact " + _TAG_ID},
                 },
             },
         ),
@@ -436,10 +477,13 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "project_id": {"type": "string", "description": "Project ID"},
+                    "project_id": {"type": "string", "description": _PROJECT_ID},
                     "reviewed_at": {
                         "type": "string",
-                        "description": "Optional ISO 8601 timestamp; defaults to now in UTC",
+                        "description": (
+                            "Optional ISO 8601 instant, e.g. 2026-03-22T15:40:11Z; "
+                            "without an offset it is read as UTC. Defaults to now."
+                        ),
                     },
                 },
                 "required": ["project_id"],
@@ -455,7 +499,7 @@ async def list_tools() -> list[Tool]:
             description="Get a single folder by its OmniFocus ID.",
             inputSchema={
                 "type": "object",
-                "properties": {"folder_id": {"type": "string", "description": "Folder ID"}},
+                "properties": {"folder_id": {"type": "string", "description": _FOLDER_ID}},
                 "required": ["folder_id"],
             },
         ),
@@ -471,7 +515,7 @@ async def list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "parent_folder_id": {"type": "string"},
+                    "parent_folder_id": {"type": "string", "description": "Parent " + _FOLDER_ID},
                 },
                 "required": ["name"],
             },
@@ -482,9 +526,12 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "folder_id": {"type": "string"},
+                    "folder_id": {"type": "string", "description": _FOLDER_ID},
                     "name": {"type": "string"},
-                    "parent_folder_id": {"type": "string"},
+                    "parent_folder_id": {
+                        "type": "string",
+                        "description": "New parent " + _FOLDER_ID,
+                    },
                     "clear_parent": {"type": "boolean"},
                 },
                 "required": ["folder_id"],
@@ -495,7 +542,7 @@ async def list_tools() -> list[Tool]:
             description="Drop a folder by ID.",
             inputSchema={
                 "type": "object",
-                "properties": {"folder_id": {"type": "string"}},
+                "properties": {"folder_id": {"type": "string", "description": _FOLDER_ID}},
                 "required": ["folder_id"],
             },
         ),
@@ -517,7 +564,7 @@ async def list_tools() -> list[Tool]:
             description="Get a single tag by its OmniFocus ID.",
             inputSchema={
                 "type": "object",
-                "properties": {"tag_id": {"type": "string", "description": "Tag ID"}},
+                "properties": {"tag_id": {"type": "string", "description": _TAG_ID}},
                 "required": ["tag_id"],
             },
         ),
@@ -528,7 +575,7 @@ async def list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "parent_tag_id": {"type": "string"},
+                    "parent_tag_id": {"type": "string", "description": "Parent " + _TAG_ID},
                     "note": {"type": "string"},
                 },
                 "required": ["name"],
@@ -540,9 +587,9 @@ async def list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "tag_id": {"type": "string"},
+                    "tag_id": {"type": "string", "description": _TAG_ID},
                     "name": {"type": "string"},
-                    "parent_tag_id": {"type": "string"},
+                    "parent_tag_id": {"type": "string", "description": "New parent " + _TAG_ID},
                     "clear_parent": {"type": "boolean"},
                     "note": {"type": "string"},
                 },
@@ -554,7 +601,7 @@ async def list_tools() -> list[Tool]:
             description="Drop a tag by ID.",
             inputSchema={
                 "type": "object",
-                "properties": {"tag_id": {"type": "string"}},
+                "properties": {"tag_id": {"type": "string", "description": _TAG_ID}},
                 "required": ["tag_id"],
             },
         ),
@@ -571,8 +618,29 @@ async def list_tools() -> list[Tool]:
 # ---------------------------------------------------------------------------
 
 
+def _structured_result(name: str, contents: list[TextContent]) -> CallToolResult:
+    """Attach ``structuredContent`` to a handler's JSON text result.
+
+    The text content is returned unchanged for backward compatibility. Error payloads
+    (``{"error": ...}``) are flagged with ``isError`` and carry no structured content; top-level
+    arrays are wrapped in an object (``LIST_RESULT_KEYS``) because MCP requires structured content
+    to be an object.
+    """
+    data = json.loads(contents[0].text)
+    if isinstance(data, dict) and set(data) == {"error"}:
+        return CallToolResult(content=list(contents), isError=True)
+    if isinstance(data, list):
+        data = {LIST_RESULT_KEYS[name]: data}
+    return CallToolResult(content=list(contents), structuredContent=data)
+
+
 @server.call_tool()  # type: ignore[untyped-decorator]
-async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
+    """Dispatch a tool call and return text plus schema-conforming structured content."""
+    return _structured_result(name, await _dispatch(name, arguments))
+
+
+async def _dispatch(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     """Dispatch incoming tool calls to the appropriate handler."""
     handlers: dict[str, Any] = {
         "list_tasks": _handle_list_tasks,
@@ -606,7 +674,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         return _text({"error": f"Unknown tool: {name}"})
     try:
         typed_handler = cast(Callable[[dict[str, Any]], Awaitable[list[TextContent]]], handler)
-        return await typed_handler(arguments)
+        with local_timezone(arguments.get("timezone")):
+            return await typed_handler(arguments)
     except OFError as exc:
         return _text({"error": str(exc)})
 

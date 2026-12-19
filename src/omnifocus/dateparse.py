@@ -14,9 +14,45 @@ from __future__ import annotations
 __author__ = "Maciej Szymczak <maciej@szymczak.at>"
 
 import re
-from datetime import datetime, timedelta
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timedelta, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import click
+
+from omnifocus.errors import OFError
+
+# The user's time zone for relative words (today, tomorrow, weekdays), set per
+# call by an MCP client that knows where the user is; None means the server's.
+_LOCAL_TIMEZONE: ContextVar[tzinfo | None] = ContextVar("of_local_timezone", default=None)
+
+
+@contextmanager
+def local_timezone(name: str | None) -> Iterator[None]:
+    """Resolve relative date words in the IANA time zone *name* within this block.
+
+    Args:
+        name: An IANA name such as ``Europe/Belgrade``, or ``None``/empty for the
+            server's local time zone.
+
+    Raises:
+        OFError: If *name* is not a known IANA time zone.
+    """
+    zone: tzinfo | None = None
+    if name:
+        try:
+            zone = ZoneInfo(name)
+        except ZoneInfoNotFoundError, ValueError:
+            raise OFError(
+                f"Unknown time zone {name!r}: use an IANA name such as Europe/Belgrade"
+            ) from None
+    token = _LOCAL_TIMEZONE.set(zone)
+    try:
+        yield
+    finally:
+        _LOCAL_TIMEZONE.reset(token)
 
 
 def parse_due(value: str) -> datetime:
@@ -27,12 +63,15 @@ def parse_due(value: str) -> datetime:
 
     Returns:
         Parsed datetime with a conventional 19:00 local time for date-only
-        inputs.
+        inputs. Relative words count days in the time zone set with
+        :func:`local_timezone`, or else the server's.
 
     Raises:
         click.BadParameter: If ``value`` is not recognised.
     """
-    today = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    zone = _LOCAL_TIMEZONE.get()
+    now = datetime.now(zone) if zone is not None else datetime.now().astimezone()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     s = value.strip().lower()
 
     if s in ("today", "tod"):
