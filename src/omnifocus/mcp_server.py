@@ -125,6 +125,21 @@ async def _service_text(coro: Awaitable[Any]) -> list[TextContent]:
         return _text({"error": str(exc)})
 
 
+# Due and defer dates are floating local times in OmniFocus: the stored digits
+# are shown as they are on every device, with no time zone.
+_LOCAL_DATE_INPUT = (
+    "{what} as local wall-clock time without offset, YYYY-MM-DDTHH:MM:SS: stored as "
+    "written, the way times show in the OmniFocus app. An offset or Z is dropped, "
+    "not converted, so send the user's local time, not UTC. Also accepted: "
+    "YYYY-MM-DD (19:00), today, tomorrow, mon-sun (days counted in the server's "
+    "time zone){clear}"
+)
+_DUE_INPUT = _LOCAL_DATE_INPUT.format(what="Due date", clear=".")
+_DEFER_INPUT = _LOCAL_DATE_INPUT.format(what="Defer date", clear=".")
+_DUE_UPDATE = _LOCAL_DATE_INPUT.format(what="Due date", clear="; empty string clears it.")
+_DEFER_UPDATE = _LOCAL_DATE_INPUT.format(what="Defer date", clear="; empty string clears it.")
+
+
 async def _load_model(force: bool = False) -> OFModel:
     """Load the current OFModel via the store."""
     async with OFocusStore.from_env() as store:
@@ -238,14 +253,8 @@ def _tool_definitions() -> list[Tool]:
                             "cannot be combined with project"
                         ),
                     },
-                    "due": {
-                        "type": "string",
-                        "description": "Due date ISO 8601 or natural (today/tomorrow/mon-sun)",
-                    },
-                    "defer": {
-                        "type": "string",
-                        "description": "Defer date ISO 8601 or natural (today/tomorrow/mon-sun)",
-                    },
+                    "due": {"type": "string", "description": _DUE_INPUT},
+                    "defer": {"type": "string", "description": _DEFER_INPUT},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "repeat_every": {
@@ -305,11 +314,8 @@ def _tool_definitions() -> list[Tool]:
                         "type": "boolean",
                         "description": "When true, move task to inbox",
                     },
-                    "due": {"type": "string", "description": "ISO 8601 datetime or empty to clear"},
-                    "defer": {
-                        "type": "string",
-                        "description": "ISO 8601 datetime or empty to clear",
-                    },
+                    "due": {"type": "string", "description": _DUE_UPDATE},
+                    "defer": {"type": "string", "description": _DEFER_UPDATE},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "estimate": {
@@ -368,8 +374,8 @@ def _tool_definitions() -> list[Tool]:
                 "properties": {
                     "name": {"type": "string"},
                     "folder": {"type": "string", "description": "Folder name substring"},
-                    "due": {"type": "string", "description": "Due date ISO 8601 or natural"},
-                    "defer": {"type": "string", "description": "Defer date ISO 8601 or natural"},
+                    "due": {"type": "string", "description": _DUE_INPUT},
+                    "defer": {"type": "string", "description": _DEFER_INPUT},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "status": {"type": "string", "enum": ["active", "inactive"]},
@@ -393,11 +399,8 @@ def _tool_definitions() -> list[Tool]:
                         "type": "boolean",
                         "description": "Remove folder assignment from the project",
                     },
-                    "due": {"type": "string", "description": "ISO 8601 datetime or empty to clear"},
-                    "defer": {
-                        "type": "string",
-                        "description": "ISO 8601 datetime or empty to clear",
-                    },
+                    "due": {"type": "string", "description": _DUE_UPDATE},
+                    "defer": {"type": "string", "description": _DEFER_UPDATE},
                     "flagged": {"type": "boolean"},
                     "note": {"type": "string"},
                     "status": {"type": "string", "enum": ["active", "inactive", "done", "dropped"]},
@@ -464,7 +467,10 @@ def _tool_definitions() -> list[Tool]:
                     "project_id": {"type": "string", "description": _PROJECT_ID},
                     "reviewed_at": {
                         "type": "string",
-                        "description": "Optional ISO 8601 timestamp; defaults to now in UTC",
+                        "description": (
+                            "Optional ISO 8601 instant, e.g. 2026-03-22T15:40:11Z; "
+                            "without an offset it is read as UTC. Defaults to now."
+                        ),
                     },
                 },
                 "required": ["project_id"],

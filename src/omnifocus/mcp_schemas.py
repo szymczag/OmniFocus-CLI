@@ -19,7 +19,12 @@ _BOOL: dict[str, Any] = {"type": "boolean"}
 _INT: dict[str, Any] = {"type": "integer"}
 _NINT: dict[str, Any] = {"type": ["integer", "null"]}
 _STR_LIST: dict[str, Any] = {"type": "array", "items": _STR}
-_ISO = "ISO 8601 datetime"
+# Timestamps are UTC instants; due and defer dates are floating local times.
+_UTC = "UTC instant, ISO 8601 with offset (e.g. 2026-03-22T15:40:11+00:00)"
+_LOCAL = (
+    "local wall-clock time without offset, YYYY-MM-DDTHH:MM:SS, as shown in the "
+    "OmniFocus app on every device (not UTC)"
+)
 
 
 def _d(base: dict[str, Any], description: str) -> dict[str, Any]:
@@ -48,10 +53,10 @@ TASK_SUMMARY: dict[str, Any] = _obj(
         "project_folder_name": _NSTR,
         "inbox": _BOOL,
         "flagged": _BOOL,
-        "due": _d(_NSTR, f"{_ISO} (local wall-clock time)"),
-        "start": _d(_NSTR, f"Defer date, {_ISO} (OmniFocus internal name)"),
-        "defer": _d(_NSTR, f"Defer date, {_ISO} (alias of start)"),
-        "completed": _d(_NSTR, _ISO),
+        "due": _d(_NSTR, f"Due date, {_LOCAL}"),
+        "start": _d(_NSTR, f"Defer date (OmniFocus internal name), {_LOCAL}"),
+        "defer": _d(_NSTR, f"Defer date (alias of start), {_LOCAL}"),
+        "completed": _d(_NSTR, f"Completion time, {_UTC}"),
         "note": _STR,
         "tag_ids": _STR_LIST,
         "tag_names": _STR_LIST,
@@ -74,15 +79,15 @@ _PROJECT_FIELDS: dict[str, Any] = {
     "status": _d(_STR, "active, inactive, done or dropped"),
     "singleton": _d(_BOOL, "True for single-action lists"),
     "rank": _INT,
-    "added": _d(_STR, _ISO),
-    "modified": _d(_STR, _ISO),
+    "added": _d(_STR, _UTC),
+    "modified": _d(_STR, _UTC),
     "flagged": _BOOL,
-    "due": _d(_NSTR, _ISO),
-    "start": _d(_NSTR, f"Defer date, {_ISO}"),
+    "due": _d(_NSTR, f"Due date, {_LOCAL}"),
+    "start": _d(_NSTR, f"Defer date, {_LOCAL}"),
     "note": _STR,
-    "completed": _d(_NSTR, _ISO),
-    "last_review": _d(_NSTR, _ISO),
-    "next_review": _d(_NSTR, _ISO),
+    "completed": _d(_NSTR, f"Completion time, {_UTC}"),
+    "last_review": _d(_NSTR, _UTC),
+    "next_review": _d(_NSTR, _UTC),
     "review_interval": _NSTR,
     "tag_ids": _STR_LIST,
     "repetition_rule": _NSTR,
@@ -127,8 +132,8 @@ FOLDER: dict[str, Any] = _obj(
         "name": _STR,
         "parent_folder_id": _NSTR,
         "rank": _INT,
-        "added": _d(_STR, _ISO),
-        "modified": _d(_STR, _ISO),
+        "added": _d(_STR, _UTC),
+        "modified": _d(_STR, _UTC),
     }
 )
 
@@ -146,10 +151,10 @@ TAG_SUMMARY: dict[str, Any] = _obj(
         "name": _STR,
         "parent_tag_id": _NSTR,
         "rank": _INT,
-        "added": _d(_NSTR, _ISO),
-        "modified": _d(_NSTR, _ISO),
+        "added": _d(_NSTR, _UTC),
+        "modified": _d(_NSTR, _UTC),
         "note": _STR,
-        "hidden": _d(_NSTR, f"{_ISO} when dropped/hidden, null if visible"),
+        "hidden": _d(_NSTR, f"When dropped/hidden, {_UTC}; null if visible"),
         "parent_name": _NSTR,
         "child_tag_ids": _STR_LIST,
     }
